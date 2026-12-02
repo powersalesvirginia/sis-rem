@@ -287,7 +287,8 @@ async function persist(partes){
       proms.push(setDoc(DOC_LANC(), {
         mes:  DB.config.mesRef,
         lanc: (DB.lanc||{})[DB.config.mesRef]||{},
-        nomes: carimbarNomes(DB.config.mesRef) // quem estava em cada folha/setor neste mês
+        nomes: carimbarNomes(DB.config.mesRef), // quem estava em cada folha/setor neste mês
+        bases: carimbarBases(DB.config.mesRef)  // comissão base de cada folha neste mês
       }));
     }
     if(salvar.includes('valid')){
@@ -318,6 +319,8 @@ async function carregarLanc(mes){
   DB.lanc[mes] = snap.exists() ? (snap.data().lanc||{}) : {};
   DB.lancNomes = DB.lancNomes || {};
   DB.lancNomes[mes] = snap.exists() ? (snap.data().nomes||{}) : {};
+  DB.lancBases = DB.lancBases || {};
+  DB.lancBases[mes] = snap.exists() ? (snap.data().bases||{}) : {};
 }
 
 /* ===== HISTÓRICO DE NOMES POR MÊS =====
@@ -349,6 +352,42 @@ function carimbarNomes(mes){
     });
   }
   return nm;
+}
+// Comissão base da folha no mês (registro do mês; sem registro = base atual)
+function baseNoMes(f,mes){
+  var b=((DB.lancBases||{})[mes]||{})[f.id];
+  return (b!=null&&b!=='')?+b:f.base;
+}
+// Ao salvar o mês mais recente, registra a base atual das folhas que ainda não têm registro.
+function carimbarBases(mes){
+  DB.lancBases=DB.lancBases||{};
+  var bs=DB.lancBases[mes]=DB.lancBases[mes]||{};
+  if(mes===ultimoMes()){
+    Object.keys((DB.lanc||{})[mes]||{}).forEach(function(fid){
+      if(bs[fid]!=null) return;
+      var f=(DB.folhas||[]).find(function(x){return x.id===fid;});
+      if(f&&f.base!=null) bs[fid]=f.base;
+    });
+  }
+  return bs;
+}
+/* congelarMes: fixa no documento do mês o nome e a base de TODAS as folhas.
+ * Quem já tem registro no mês é mantido; quem não tem recebe o nome/base de hoje.
+ * Usado ao abrir um mês novo (o mês que fecha fica fixado) e no botão
+ * "Fixar nomes dos meses" da Configuração. */
+async function congelarMes(mes){
+  if(ehRH(SESS)) return 0;
+  if(!(DB.lancNomes||{})[mes]) await carregarLanc(mes);
+  var nm=DB.lancNomes[mes]=DB.lancNomes[mes]||{};
+  DB.lancBases=DB.lancBases||{};
+  var bs=DB.lancBases[mes]=DB.lancBases[mes]||{};
+  var novos=0;
+  (DB.folhas||[]).forEach(function(f){
+    if(!nm[f.id]&&f.nome){ nm[f.id]=f.nome; novos++; }
+    if(bs[f.id]==null&&f.base!=null){ bs[f.id]=f.base; }
+  });
+  await setDoc(DOC_LANC(mes), {mes:mes, nomes:nm, bases:bs}, {merge:true});
+  return novos;
 }
 
 let _unsubConfig=null, _unsubValid=null;
@@ -589,16 +628,17 @@ function lancDoKPI(lanc, nomeKPI){
 function calcFolha(f,mes){
   const p=perfilDe(f); if(!p)return null;
   const lanc=(DB.lanc[mes]||{})[f.id]||{};
+  const base=baseNoMes(f,mes);
   const itens=p.kpis.map(k=>{
     const l=lancDoKPI(lanc, k.k), a=atingKPI(l,k);
-    const vItem=f.base*k.peso/100;
+    const vItem=base*k.peso/100;
     return{...k,meta:l&&l.meta!=null?l.meta:null,real:l&&l.real!=null?l.real:null,ating:a,vItem,rs:a==null?0:vItem*a/100};
   });
   const atingTotal=itens.reduce((s,i)=>s+(i.ating??0)*i.peso/100,0);
   const total=itens.reduce((s,i)=>s+i.rs,0);
   const cfg=DB.meses[mes]||{dUteis:0,nUteis:0,dRealiz:0};
   const dsr=cfg.dUteis?total/cfg.dUteis*(cfg.nUteis||0):0;
-  return{itens,atingTotal,total,dsr,cfg};
+  return{itens,atingTotal,total,dsr,cfg,base};
 }
 function statusOp(mes,op){
   const fech=(DB.fechamento[mes]||{})[op];
@@ -876,7 +916,7 @@ function pgConsolidado(el,u){
       return vals.reduce(function(s,v){return s+v;},0)/vals.length;
     }) : [];
     var mediaAting=(function(){var vals=linhas.map(function(x){return x.c.atingTotal;}).filter(function(v){return v!=null;});return vals.length?vals.reduce(function(s,v){return s+v;},0)/vals.length:0;})();
-    var somaComissao=linhas.reduce(function(s,x){return s+valorPago(x.f.id,x.c.total||0,x.f.base||0).pago;},0);
+    var somaComissao=linhas.reduce(function(s,x){return s+valorPago(x.f.id,x.c.total||0,x.c.base||0).pago;},0);
     var mediaComissao=nRns?somaComissao/nRns:0;
     var tfKpiCells = modoDet ? mediasKpi.map(function(m){return '<td class="'+classAting(m)+'"><b>'+(m==null?'—':fmtPct(m))+'</b></td>';}).join('') : '';
     var nKpiCols = modoDet ? p.kpis.length : 0;
@@ -970,7 +1010,7 @@ function pgConsolidado(el,u){
       html2+='<div class="ferista-card">';
       html2+='<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">';
       html2+='<span style="background:var(--amber);color:#fff;border-radius:6px;padding:2px 8px;font-size:11px;font-weight:700">FERISTA</span>';
-      html2+='<b style="font-size:14px">'+esc(f.nome)+'</b>';
+      html2+='<b style="font-size:14px">'+esc(nomeNoMes(f,mes)||f.nome)+'</b>';
       html2+='<span style="color:var(--mut);font-size:12px">Op. '+f.op+' — '+esc(opNome)+'</span>';
       if(somenteLeitura){
         html2+=statusTag(f.id)+'<span class="fill"></span>';
@@ -1072,7 +1112,7 @@ function pgMinhaRem(el,u){
     if(!c||!p){
       h+='<div class="empty">Perfil de remuneração não encontrado para sua folha.</div>';
     } else {
-      var v=valorPago(minha.id,c.total,minha.base);
+      var v=valorPago(minha.id,c.total,c.base);
       // cartão de resumo
       h+='<div style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:16px">';
       h+='<div class="chip" style="min-width:130px"><small>% Atingimento</small>'+fmtPct(c.atingTotal)+'</div>';
@@ -1109,12 +1149,12 @@ function pgMinhaRem(el,u){
     equipe.map(function(f){return {f:f,c:calcFolha(f,mes)};}).filter(function(x){return x.c;})
       .sort(function(a,b){return b.c.atingTotal-a.c.atingTotal;})
       .forEach(function(x){
-        var vv=valorPago(x.f.id,x.c.total,x.f.base);
+        var vv=valorPago(x.f.id,x.c.total,x.c.base);
         somaEq+=vv.pago;
         var op=opDe(x.f.op);
         var pp=perfilDe(x.f);
         h+='<tr class="click" onclick="go(\'folha\',\''+x.f.id+'\')" style="cursor:pointer">';
-        h+='<td class="l"><b>'+esc(x.f.nome)+'</b></td>';
+        h+='<td class="l"><b>'+esc(nomeNoMes(x.f,mes)||x.f.nome)+'</b></td>';
         h+='<td>'+(op?esc(op.nome):x.f.op)+'</td>';
         h+='<td style="font-size:12px">'+(pp?esc(pp.nome):'—')+'</td>';
         h+='<td class="'+classTotal(x.c.atingTotal)+'">'+fmtPct(x.c.atingTotal)+'</td>';
@@ -1176,13 +1216,13 @@ function pgConsolidadoGV(el,u){
 
       var somaTotal=0;
       g.linhas.forEach(function(x){
-        var vv=valorPago(x.f.id,x.c.total,x.f.base);
+        var vv=valorPago(x.f.id,x.c.total,x.c.base);
         somaTotal+=vv.pago;
         var usr=DB.usuarios.find(function(uu){return uu.id===x.f.userId;});
         var login=usr?esc(usr.login):'<span style="color:var(--amber)">sem vínculo</span>';
         h+='<tr data-fid="'+x.f.id+'">';
         h+='<td><b>'+x.f.op+'</b></td>';
-        h+='<td class="l">'+esc(x.f.nome)+statusTag(x.f.id)+'</td>';
+        h+='<td class="l">'+esc(nomeNoMes(x.f,mes)||x.f.nome)+statusTag(x.f.id)+'</td>';
         h+='<td style="font-size:12px">'+login+'</td>';
         h+=kpis.map(function(k,ki){var i=x.c.itens[ki];var at=i?i.ating:null;return '<td class="'+classAting(at)+'">'+(at==null?'—':fmtPct(at))+'</td>';}).join('');
         h+='<td class="'+classTotal(x.c.atingTotal)+'">'+fmtPct(x.c.atingTotal)+'</td>';
@@ -1283,7 +1323,7 @@ function resLinhaMes(f,mes){
   if(!lanc||!Object.keys(lanc).length) return null;
   var ant=DB.config.mesRef, c, v, st;
   DB.config.mesRef=mes; // valorPago/statusDoRN usam o mês de referência
-  try{ c=calcFolha(f,mes); if(c){ v=valorPago(f.id,c.total,f.base||0); st=statusDoRN(f.id); } }
+  try{ c=calcFolha(f,mes); if(c){ v=valorPago(f.id,c.total,c.base||0); st=statusDoRN(f.id); } }
   finally{ DB.config.mesRef=ant; }
   if(!c) return null;
   var itens=c.itens.filter(function(i){return i.ating!=null;}).map(function(i){
@@ -1669,7 +1709,7 @@ function pgFolha(el,u){
       <div style="flex:1"></div>
       <div class="chip"><small>% Ating.</small>${fmtPct(c.atingTotal)}</div>
       <div class="chip"><small>DSR aprox.</small>${window._hideValores?'R$ ••••':fmtBRL(c.dsr)}</div>
-      <div class="chip"><small>Comissão base</small>${window._hideValores?'R$ ••••':fmtBRL(f.base)}</div>
+      <div class="chip"><small>Comissão base</small>${window._hideValores?'R$ ••••':fmtBRL(c.base)}</div>
       <button class="btn ghost sm no-print" onclick="toggleValores()" title="${window._hideValores?'Exibir valores':'Ocultar valores'}" style="font-size:16px;padding:6px 10px">${window._hideValores?'🙈':'👁'}</button>
     </div>
     <div class="folha-body">
@@ -1685,7 +1725,7 @@ function pgFolha(el,u){
         <table><tr class="totalrow"><td>TOTAL TENDÊNCIA</td><td class="r" colspan="2">${window._hideValores?'R$ ••••••':fmtBRL(c.total)}</td></tr>${(function(){
           var s=statusDoRN(f.id);
           if(!s) return '';
-          var v=valorPago(f.id,c.total,f.base);
+          var v=valorPago(f.id,c.total,c.base);
           if(Math.abs(v.pago-c.total)<0.005 && s.tipo!=='novo') return '';
           if(s.tipo==='ferias'||s.tipo==='atestado'){
             var trab=30-(s.dias||0); if(trab<0)trab=0;
@@ -1804,7 +1844,7 @@ function pgLanc(el,u){
       <thead><tr><th>Setor</th><th style="text-align:left">Nome</th>${p.kpis.map(k=>`<th>${esc(k.k)}<br><span style="font-weight:400;font-size:10px">meta · real</span></th>`).join('')}</tr></thead>
       <tbody>${fs.map(f=>{
         const lc=(DB.lanc[mes]||{})[f.id]||{};
-        return`<tr><td>${f.reserva?'<span style="background:var(--amber);color:#fff;border-radius:4px;padding:2px 6px;font-size:11px;font-weight:700">RESERVA</span>':'<b>'+f.op+'_'+esc(f.setor)+'</b>'}</td><td class="l">${esc(f.nome)}</td>
+        return`<tr><td>${f.reserva?'<span style="background:var(--amber);color:#fff;border-radius:4px;padding:2px 6px;font-size:11px;font-weight:700">RESERVA</span>':'<b>'+f.op+'_'+esc(f.setor)+'</b>'}</td><td class="l">${esc(nomeNoMes(f,mes)||f.nome)}</td>
         ${p.kpis.map(k=>{const l=lc[k.k]||{};return`<td><div class="pill-lanc">
           <input type="number" step="any" value="${l.meta!=null?l.meta:''}" ${fechado?'disabled':''} placeholder="meta" data-k="${esc(k.k)}" onchange="setLanc('${f.id}',this.dataset.k,'meta',this.value)">
           <input type="number" step="any" value="${l.real!=null?l.real:''}" ${fechado?'disabled':''} placeholder="real" data-k="${esc(k.k)}" onchange="setLanc('${f.id}',this.dataset.k,'real',this.value)">
@@ -1891,6 +1931,8 @@ function importarXLSX(inp,perfilId){
         DB.lanc[mes]=DB.lanc[mes]||{};DB.lanc[mes][f.id]=DB.lanc[mes][f.id]||{};
         DB.lancNomes=DB.lancNomes||{};DB.lancNomes[mes]=DB.lancNomes[mes]||{};
         if(iNom>=0&&String(r[iNom]).trim()) DB.lancNomes[mes][f.id]=String(r[iNom]).trim().toUpperCase();
+        DB.lancBases=DB.lancBases||{};DB.lancBases[mes]=DB.lancBases[mes]||{};
+        if(iBase>=0&&num(r[iBase])!=null) DB.lancBases[mes][f.id]=num(r[iBase]);
         kpiCols.forEach(kc=>{
           const m=kc.im>=0?num(r[kc.im]):null, re=kc.ir>=0?num(r[kc.ir]):null;
           if(m==null&&re==null)return;
@@ -2234,6 +2276,16 @@ function pgConfig(el,u){
       <button class="btn" onclick="novoMes()">Criar mês</button>
     </div>
   </div>
+  <div class="card"><h2>Corrigir nomes de um mês</h2>
+    <div class="help" style="margin-bottom:10px">Troca quem aparece em cada setor <b>só no mês escolhido</b>. Não muda o cadastro nem os outros meses. Para o mês atual, use Cadastros → Folhas.</div>
+    <div id="nomes-mes"></div>
+  </div>
+  <div class="card"><h2>Fixar nomes dos meses anteriores</h2>
+    <div class="help" style="margin-bottom:10px">Grava em cada mês anterior quem estava em cada setor e a base, para que importações futuras não mudem o histórico.
+    Se algum mês já está com nome errado, primeiro selecione esse mês e reimporte o arquivo dele (a importação de mês antigo corrige só aquele mês). Depois clique em fixar.</div>
+    <div id="fixar-status" class="help" style="margin-bottom:10px">Meses anteriores: ${Object.keys(DB.meses||{}).sort().filter(x=>x!==ultimoMes()).map(x=>mesLabel(x)).join(' · ')||'nenhum'}</div>
+    <button class="btn" onclick="fixarMesesAnteriores()">Fixar todos os meses anteriores</button>
+  </div>
   <div class="card"><h2>Backup local</h2>
     <div class="row">
       <button class="btn ghost" onclick="exportarJSON()">⬇ Exportar backup (.json)</button>
@@ -2273,6 +2325,7 @@ function pgConfig(el,u){
       </div>
     </div>
   </div>`;
+  renderNomesMes();
 }
 function setCfgMes(campo,v){DB.meses[DB.config.mesRef][campo]=+v||0;persistConfig();}
 async function novoMes(){
@@ -2280,6 +2333,13 @@ async function novoMes(){
   if(!/^\d{4}-\d{2}$/.test(m)){toast('Formato: AAAA-MM.');return;}
   if(DB.meses[m]){toast('Este mês já existe.');return;}
   const atual=DB.config.mesRef;
+  // Fixa o mês mais recente (o que está fechando) ANTES de abrir o novo:
+  // a partir daqui, trocar nome/setor/base no mês novo não altera o histórico.
+  const fechando=ultimoMes();
+  if(fechando&&m>fechando){
+    try{ await congelarMes(fechando); }
+    catch(e){ toast('Não foi possível fixar '+mesLabel(fechando)+': '+e.message); return; }
+  }
   DB.meses[m]={dUteis:22,dRealiz:22,nUteis:8};
   DB.lanc[m]={};
   if($('#copiar_metas').checked){
@@ -2288,7 +2348,65 @@ async function novoMes(){
       Object.entries(kpis).forEach(([k,v])=>{DB.lanc[m][fid][k]={meta:v.meta!=null?v.meta:null,real:null};});
     });
   }
-  DB.config.mesRef=m;render();toast('Mês '+mesLabel(m)+' criado.');
+  DB.lancNomes=DB.lancNomes||{};DB.lancNomes[m]={};
+  DB.lancBases=DB.lancBases||{};DB.lancBases[m]={};
+  DB.config.mesRef=m;
+  await persist(['config','lanc']);
+  render();toast('Mês '+mesLabel(m)+' criado. '+(fechando&&m>fechando?mesLabel(fechando)+' ficou fixado.':''));
+}
+/* ===== CORRIGIR NOMES DE UM MÊS ===== */
+async function renderNomesMes(){
+  const el=$('#nomes-mes'); if(!el) return;
+  const ms=Object.keys(DB.meses||{}).sort().reverse();
+  let mes=window._nmMes; if(!mes||!DB.meses[mes]) mes=window._nmMes=(ms.find(x=>x!==ultimoMes())||ms[0]);
+  let op=window._nmOp!=null?window._nmOp:(DB.operacoes[0]?DB.operacoes[0].id:1);
+  if(!mes){el.innerHTML='<div class="help">Nenhum mês.</div>';return;}
+  if(!(DB.lancNomes||{})[mes]){ el.innerHTML='<div class="help">Carregando…</div>'; await carregarLanc(mes); }
+  const nm=(DB.lancNomes||{})[mes]||{};
+  const fs=(DB.folhas||[]).filter(f=>f.op===+op).sort((a,b)=>String(a.setor).localeCompare(String(b.setor)));
+  let h='<div class="row" style="margin-bottom:12px">';
+  h+='<div class="fld"><label>Mês</label><select onchange="window._nmMes=this.value;renderNomesMes()">'+ms.map(x=>'<option value="'+x+'" '+(x===mes?'selected':'')+'>'+mesLabel(x)+'</option>').join('')+'</select></div>';
+  h+='<div class="fld"><label>Operação</label><select onchange="window._nmOp=+this.value;renderNomesMes()">'+DB.operacoes.map(o=>'<option value="'+o.id+'" '+(o.id===+op?'selected':'')+'>'+o.id+' — '+esc(o.nome)+'</option>').join('')+'</select></div>';
+  h+='</div>';
+  h+='<div class="tbl-wrap"><table class="data"><thead><tr><th>Setor</th><th style="text-align:left">Nome em '+mesLabel(mes)+'</th><th style="text-align:left">Cadastro hoje</th></tr></thead><tbody>';
+  fs.forEach(f=>{
+    const atual=nomeNoMes(f,mes)||f.nome;
+    h+='<tr><td><b>'+f.op+'_'+esc(f.setor||'')+'</b></td>';
+    h+='<td class="l"><input data-nmfid="'+f.id+'" value="'+esc(atual)+'" style="width:100%;min-width:220px"'+(nm[f.id]?'':' title="Sem registro neste mês: mostrando o nome atual"')+'></td>';
+    h+='<td class="l" style="color:var(--mut);font-size:12px">'+esc(f.nome)+'</td></tr>';
+  });
+  h+='</tbody></table></div>';
+  h+='<div class="row" style="margin-top:12px"><button class="btn" onclick="salvarNomesMes()">Salvar nomes de '+mesLabel(mes)+'</button></div>';
+  el.innerHTML=h;
+}
+async function salvarNomesMes(){
+  if(ehRH(SESS)){ toast('Acesso somente para consulta: nada foi alterado.'); return; }
+  const mes=window._nmMes; if(!mes) return;
+  DB.lancNomes=DB.lancNomes||{};
+  const nm=DB.lancNomes[mes]=DB.lancNomes[mes]||{};
+  const novos={}; let n=0;
+  document.querySelectorAll('#nomes-mes input[data-nmfid]').forEach(inp=>{
+    const v=String(inp.value||'').trim().toUpperCase(); if(!v) return;
+    const fid=inp.getAttribute('data-nmfid');
+    if(nm[fid]!==v) n++;
+    novos[fid]=v;
+  });
+  try{
+    await setDoc(DOC_LANC(mes), {mes:mes, nomes:novos}, {merge:true});
+    Object.assign(nm,novos);
+    toast(n?n+' nome(s) salvo(s) em '+mesLabel(mes)+'.':'Nomes de '+mesLabel(mes)+' fixados.');
+    renderNomesMes();
+  }catch(e){ toast('Erro ao salvar: '+e.message); }
+}
+async function fixarMesesAnteriores(){
+  const ms=Object.keys(DB.meses||{}).sort().filter(x=>x!==ultimoMes());
+  if(!ms.length){toast('Nenhum mês anterior.');return;}
+  const out=[];
+  try{
+    for(const x of ms){ const n=await congelarMes(x); out.push(mesLabel(x)+': '+(n?n+' nome(s) fixado(s)':'já estava fixado')); }
+    const el=$('#fixar-status'); if(el) el.textContent=out.join(' · ');
+    toast('Meses anteriores fixados.');
+  }catch(e){ toast('Erro ao fixar: '+e.message); }
 }
 function exportarJSON(){
   const blob=new Blob([JSON.stringify(DB,null,1)],{type:'application/json'});
@@ -2402,7 +2520,7 @@ function abrirJust(folhaId, evt){
 
   let body = '<div class="modal-bg" id="just-modal" onclick="fecharJust(event)">';
   body += '<div class="modal" onclick="event.stopPropagation()">';
-  body += '<h3>💬 Justificativas — '+esc(f.nome)+'<br>';
+  body += '<h3>💬 Justificativas — '+esc(nomeNoMes(f,mes)||f.nome)+'<br>';
   body += '<small style="font-family:\'IBM Plex Sans\';font-weight:500;color:var(--mut);font-size:13px">'+f.op+'_'+esc(f.setor)+' · '+mesLabel(mes)+'</small></h3>';
 
   // Lista de justificativas existentes
@@ -2473,7 +2591,7 @@ function enviarJust(folhaId){
     id: uid(),
     mes: DB.config.mesRef,
     folhaId: folhaId,
-    folhaNome: f ? f.nome : folhaId,
+    folhaNome: f ? (nomeNoMes(f,DB.config.mesRef)||f.nome) : folhaId,
     folhaSetor: f ? f.op+'_'+f.setor : '',
     userId: SESS.id,
     userName: SESS.nome,
@@ -2744,7 +2862,7 @@ function valorPago(folhaId, total, base){
 // Célula de comissão no consolidado
 function comissaoCell(folhaId,total,ocultar){
   var f=DB.folhas.find(function(x){return x.id===folhaId;});
-  var base=f?f.base:0;
+  var base=f?baseNoMes(f,DB.config.mesRef):0;
   var v=valorPago(folhaId,total,base);
   if(ocultar){
     return '<b><span style="letter-spacing:2px;color:var(--mut)">R$ ••••••</span></b>';
@@ -2804,7 +2922,7 @@ function abrirStatus(folhaId,evt){
   var diasAtual=atual?(atual.dias||0):0;
   var body='<div class="modal-bg" id="just-modal" onclick="fecharJust(event)">';
   body+='<div class="modal" style="max-width:380px" onclick="event.stopPropagation()">';
-  body+='<h3>⚑ Marcar situação<br><small style="font-family:\'IBM Plex Sans\';font-weight:500;color:var(--mut);font-size:13px">'+esc(f?f.nome:'')+'</small></h3>';
+  body+='<h3>⚑ Marcar situação<br><small style="font-family:\'IBM Plex Sans\';font-weight:500;color:var(--mut);font-size:13px">'+esc(f?(nomeNoMes(f,DB.config.mesRef)||f.nome):'')+'</small></h3>';
   body+='<div style="display:flex;flex-direction:column;gap:8px">';
   [['ferias','🏖️ Férias'],['atestado','🏥 Atestado'],['novo','🆕 RN Novo']].forEach(function(o){
     var sel=tipoAtual===o[0];
@@ -2867,7 +2985,7 @@ function atualizarPreviewNovo(folhaId){
   var f=DB.folhas.find(function(x){return x.id===folhaId;});
   var c=f?calcFolha(f,DB.config.mesRef):null;
   if(!c){ prev.textContent=''; return; }
-  var vGar=f.base; // 100% da base
+  var vGar=c.base; // 100% da base
   var realMaior=c.total>vGar;
   if(modo==='garantido'){
     var aviso=realMaior?' <span style="color:var(--amber);font-weight:700">⚠ O real ('+fmtBRL(c.total)+') é maior — considere "Valor real"</span>':'';
@@ -3001,7 +3119,7 @@ function exportarRemuneracao(){
     // RN e GV: calcular
     var c=calcFolha(f,mes);
     if(!c){ return; }
-    var v=valorPago(f.id,c.total,f.base);
+    var v=valorPago(f.id,c.total,c.base);
     var s=statusDoRN(f.id);
     var ajuste='', obsDias='', dias='';
     if(s){
@@ -3054,7 +3172,7 @@ Object.assign(window, {
   addUsuario, delUsuario, setUserNome,
   setOpNome:(id,v)=>{opDe(id).nome=v;persistConfig();},
   setOpGC:(id,v)=>{opDe(id).gc=v;persistConfig();},
-  setCfgMes, novoMes, exportarJSON, importarJSON,
+  setCfgMes, novoMes, fixarMesesAnteriores, renderNomesMes, salvarNomesMes, exportarJSON, importarJSON,
   trocarSenha,
   setResFiltro, toggleResMes, setResMeses, abrirResVend, exportarResumo, setResBusca,
 });
