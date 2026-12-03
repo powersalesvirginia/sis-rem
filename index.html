@@ -353,10 +353,20 @@ function carimbarNomes(mes){
   }
   return nm;
 }
-// Comissão base da folha no mês (registro do mês; sem registro = base atual)
+// O mês ainda está em aberto para a operação? Em aberto = é o mês mais recente,
+// ou é o mês anterior a ele e a operação ainda não foi validada.
+function mesEmAberto(mes,op){
+  var ms=Object.keys(DB.meses||{}).sort(), u=ms[ms.length-1];
+  if(!u||mes>=u) return true;
+  if(mes!==ms[ms.length-2]) return false;
+  return ((DB.fechamento||{})[mes]||{})[op]!=='validado';
+}
+// Comissão base da folha no mês: mês em aberto = base do cadastro;
+// mês fechado = base registrada no mês (sem registro = base do cadastro).
 function baseNoMes(f,mes){
+  if(mesEmAberto(mes,f.op)) return +f.base||0;
   var b=((DB.lancBases||{})[mes]||{})[f.id];
-  return (b!=null&&b!=='')?+b:f.base;
+  return (b!=null&&b!=='')?+b:(+f.base||0);
 }
 // Ao salvar o mês mais recente, registra a base atual das folhas que ainda não têm registro.
 function carimbarBases(mes){
@@ -1811,6 +1821,10 @@ function validarOp(op){
   const mes=DB.config.mesRef, st=statusOp(mes,op);
   if(st.tag==='diverg'&&!confirm('Há divergência. Validar mesmo assim?'))return;
   if(st.tag==='previa'&&!confirm('Nenhum parecer registrado. Validar mesmo assim?'))return;
+  // fixa no mês a base do cadastro de cada RN da operação (é a que estava valendo até aqui)
+  DB.lancBases=DB.lancBases||{}; const bs=DB.lancBases[mes]=DB.lancBases[mes]||{}, novas={};
+  (DB.folhas||[]).filter(f=>+f.op===+op&&f.base!=null).forEach(f=>{bs[f.id]=+f.base; novas[f.id]=+f.base;});
+  setDoc(DOC_LANC(mes), {bases:novas}, {merge:true}).catch(e=>toast('Erro ao fixar bases: '+e.message));
   (DB.fechamento[mes]=DB.fechamento[mes]||{})[op]='validado';
   persistValid();toast('Operação validada e fechada.');
 }
