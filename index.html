@@ -2079,7 +2079,30 @@ function setPerfil(id, perfilId){
   toast('Perfil atualizado: '+f.nome+' → '+(p?p.nome:''));
 }
 
-function setBase(id,v){const f=DB.folhas.find(x=>x.id===id);if(f){f.base=+v||0;persistConfig();}}
+/* setBase: muda a base no cadastro e também no mês em aberto (o mais recente).
+ * Meses anteriores continuam com a base que estava fixada neles. */
+async function setBase(id,v){
+  const f=DB.folhas.find(x=>x.id===id); if(!f) return;
+  if(ehRH(SESS)){ toast('Acesso somente para consulta: nada foi alterado.'); return; }
+  f.base=+v||0;
+  persistConfig();
+  const m=ultimoMes(); if(!m) return;
+  DB.lancBases=DB.lancBases||{}; DB.lancBases[m]=DB.lancBases[m]||{};
+  DB.lancBases[m][id]=f.base;
+  try{ await setDoc(DOC_LANC(m), {bases:{[id]:f.base}}, {merge:true}); toast('Base atualizada em '+mesLabel(m)+'.'); }
+  catch(e){ toast('Erro ao salvar a base do mês: '+e.message); }
+}
+/* aplicarBasesMesAtual: copia a base do cadastro de todas as folhas para o mês em aberto. */
+async function aplicarBasesMesAtual(){
+  if(ehRH(SESS)){ toast('Acesso somente para consulta: nada foi alterado.'); return; }
+  const m=ultimoMes(); if(!m) return;
+  if(!(DB.lancBases||{})[m]) await carregarLanc(m);
+  const bs=DB.lancBases[m]=DB.lancBases[m]||{};
+  let n=0;
+  (DB.folhas||[]).forEach(f=>{ if(f.base!=null&&+bs[f.id]!==+f.base){ bs[f.id]=f.base; n++; } });
+  try{ await setDoc(DOC_LANC(m), {bases:bs}, {merge:true}); toast(n+' base(s) atualizada(s) em '+mesLabel(m)+'.'); render(); }
+  catch(e){ toast('Erro ao salvar: '+e.message); }
+}
 function addFolha(){
   const setor=$('#nf_setor').value.trim(),op=+$('#nf_op').value,nome=$('#nf_nome').value.trim().toUpperCase(),perfil=$('#nf_perfil').value;
   if(!nome){toast('Preencha o nome.');return;}
@@ -2285,6 +2308,10 @@ function pgConfig(el,u){
     Se algum mês já está com nome errado, primeiro selecione esse mês e reimporte o arquivo dele (a importação de mês antigo corrige só aquele mês). Depois clique em fixar.</div>
     <div id="fixar-status" class="help" style="margin-bottom:10px">Meses anteriores: ${Object.keys(DB.meses||{}).sort().filter(x=>x!==ultimoMes()).map(x=>mesLabel(x)).join(' · ')||'nenhum'}</div>
     <button class="btn" onclick="fixarMesesAnteriores()">Fixar todos os meses anteriores</button>
+  </div>
+  <div class="card"><h2>Aplicar bases do cadastro ao mês atual</h2>
+    <div class="help" style="margin-bottom:10px">Copia a Base R$ de Cadastros → Folhas para <b>${ultimoMes()?mesLabel(ultimoMes()):'o mês atual'}</b> (mês em aberto). Use se alguma base foi alterada no cadastro e a folha do mês ainda mostra o valor antigo. Meses anteriores não mudam.</div>
+    <button class="btn" onclick="aplicarBasesMesAtual()">Aplicar bases ao mês atual</button>
   </div>
   <div class="card"><h2>Backup local</h2>
     <div class="row">
@@ -3172,7 +3199,7 @@ Object.assign(window, {
   addUsuario, delUsuario, setUserNome,
   setOpNome:(id,v)=>{opDe(id).nome=v;persistConfig();},
   setOpGC:(id,v)=>{opDe(id).gc=v;persistConfig();},
-  setCfgMes, novoMes, fixarMesesAnteriores, renderNomesMes, salvarNomesMes, exportarJSON, importarJSON,
+  setCfgMes, novoMes, fixarMesesAnteriores, aplicarBasesMesAtual, renderNomesMes, salvarNomesMes, exportarJSON, importarJSON,
   trocarSenha,
   setResFiltro, toggleResMes, setResMeses, abrirResVend, exportarResumo, setResBusca,
 });
